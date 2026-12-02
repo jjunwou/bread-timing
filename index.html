@@ -1,0 +1,374 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>빵 굽기 타이밍</title>
+<style>
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: #2b1d14;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: system-ui, "Malgun Gothic", sans-serif;
+    touch-action: manipulation;
+    user-select: none;
+  }
+  canvas {
+    width: min(100vw, 177.78vh);
+    height: auto;
+    display: block;
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<canvas id="game" width="800" height="450"></canvas>
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = canvas.width;
+const H = canvas.height;
+const FONT = 'system-ui, "Malgun Gothic", sans-serif';
+
+// 오븐(빵이 익는 구간)과 컨베이어 두 줄
+const OVEN_LEFT = 120;
+const OVEN_RIGHT = 680;
+const OVEN_TOP = 110;
+const BELT_YS = [225, 335];   // 위 줄, 아래 줄 벨트 높이
+const BREAD_W = 90;
+const BREAD_H = 50;
+const HIT_PAD = 14;           // 클릭·터치 판정 여유 (손가락용)
+
+// 굽기 단계: 굽기 정도(0~1)가 이 값에 도달하면 해당 색이 된다
+const STAGES = [
+  { at: 0.00, name: '반죽',     color: [243, 227, 195] },
+  { at: 0.30, name: '덜 익음',  color: [234, 196, 122] },
+  { at: 0.55, name: '알맞음',   color: [214, 145, 48] },
+  { at: 0.72, name: '많이 익음', color: [150, 88, 38] },
+  { at: 0.90, name: '탔음',     color: [55, 38, 28] },
+];
+
+// 판정 구간 (굽기 정도 기준)
+const PERFECT = [0.60, 0.67];
+const GOOD = [0.55, 0.72];
+const SCORE_PERFECT = 100;
+const SCORE_GOOD = 50;
+const MAX_LIVES = 3;
+const SPEED = 120;            // 벨트 속도, 초당 픽셀
+const BEST_KEY = 'bread-timing-best';
+
+// 빵마다 굽는 속도(rate)가 다르다. 1 = 오븐을 다 지날 때 딱 탐.
+const RATE_MIN = 0.8;
+const RATE_MAX = 1.8;
+
+// ===== 상태 =====
+let state = 'title';          // 'title' | 'play' | 'over'
+let breads = [null, null];    // 줄마다 빵 하나
+let lifted = [];
+let message = '';
+let messageColor = '#fff2d6';
+let messageTimer = 0;
+let score = 0;
+let lives = MAX_LIVES;
+let best = loadBest();
+let newBest = false;
+let overTimer = 0;            // 게임오버 직후 잘못 눌러 바로 재시작되는 것 방지
+
+// 최고 점수 저장: localStorage를 못 쓰는 환경(일부 미리보기 등)에서도 게임은 계속 동작
+function loadBest() {
+  try { return Number(localStorage.getItem(BEST_KEY)) || 0; } catch (e) { return 0; }
+}
+function saveBest(value) {
+  try { localStorage.setItem(BEST_KEY, String(value)); } catch (e) { /* 저장 불가 환경 */ }
+}
+
+function newBread(lane) {
+  const rate = RATE_MIN + Math.random() * (RATE_MAX - RATE_MIN);
+  breads[lane] = { lane, x: OVEN_LEFT - BREAD_W - 20, rate };
+}
+
+function startGame() {
+  state = 'play';
+  score = 0;
+  lives = MAX_LIVES;
+  newBest = false;
+  lifted = [];
+  messageTimer = 0;
+  newBread(0);
+  newBread(1);
+}
+
+function gameOver() {
+  state = 'over';
+  overTimer = 0.8;
+  breads = [null, null];
+  if (score > best) {
+    best = score;
+    newBest = true;
+    saveBest(best);
+  }
+}
+
+// 빵 x 위치 → 오븐 통과 정도 0~1 (오븐 안에 있는 동안만 익는다)
+function progressOf(x) {
+  const center = x + BREAD_W / 2;
+  const p = (center - OVEN_LEFT) / (OVEN_RIGHT - OVEN_LEFT);
+  return Math.max(0, Math.min(1, p));
+}
+
+// 빵의 실제 굽기 정도 0~1
+function bakeOf(b) {
+  return Math.min(1, b.rate * progressOf(b.x));
+}
+
+function breadY(lane) {
+  return BELT_YS[lane] - BREAD_H;
+}
+
+// 굽기 정도 → 현재 단계 이름과 부드럽게 섞인 색
+function stageOf(p) {
+  let i = 0;
+  while (i < STAGES.length - 1 && p >= STAGES[i + 1].at) i++;
+  const a = STAGES[i];
+  const b = STAGES[Math.min(i + 1, STAGES.length - 1)];
+  const span = b.at - a.at;
+  const t = span > 0 ? Math.min(1, (p - a.at) / span) : 0;
+  const mix = a.color.map((c, k) => Math.round(c + (b.color[k] - c) * t));
+  return { name: a.name, color: `rgb(${mix.join(',')})` };
+}
+
+function judge(p) {
+  if (p >= PERFECT[0] && p <= PERFECT[1]) return 'perfect';
+  if (p >= GOOD[0] && p <= GOOD[1]) return 'good';
+  return 'fail';
+}
+
+function showMessage(text, color) {
+  message = text;
+  messageColor = color;
+  messageTimer = 1.2;
+}
+
+function fail(lane, text) {
+  lives -= 1;
+  showMessage(text, '#ff8a6b');
+  if (lives <= 0) gameOver();
+  else newBread(lane);
+}
+
+// 빵 하나를 꺼낸다
+function takeBread(lane) {
+  const b = breads[lane];
+  if (!b) return;
+  const p = bakeOf(b);
+  const s = stageOf(p);
+  lifted.push({ x: b.x, y: breadY(lane), color: s.color, alpha: 1 });
+  const result = judge(p);
+  if (result === 'perfect') {
+    score += SCORE_PERFECT;
+    showMessage('퍼펙트! +' + SCORE_PERFECT, '#ffe27a');
+    newBread(lane);
+  } else if (result === 'good') {
+    score += SCORE_GOOD;
+    showMessage('굿 +' + SCORE_GOOD, '#fff2d6');
+    newBread(lane);
+  } else {
+    fail(lane, '실패: ' + s.name);
+  }
+}
+
+// 화면 좌표 (캔버스 기준) → 그 자리에 있는 빵의 줄 번호, 없으면 -1
+function laneAt(px, py) {
+  for (let lane = 0; lane < breads.length; lane++) {
+    const b = breads[lane];
+    if (!b) continue;
+    const cx = b.x + BREAD_W / 2;
+    const cy = breadY(lane) + BREAD_H / 2;
+    const rx = BREAD_W / 2 + HIT_PAD;
+    const ry = BREAD_H / 2 + HIT_PAD;
+    const dx = (px - cx) / rx;
+    const dy = (py - cy) / ry;
+    if (dx * dx + dy * dy <= 1) return lane;
+  }
+  return -1;
+}
+
+// ===== 입력 =====
+// 시작·재시작: 아무 곳이나 클릭/터치, 또는 스페이스바
+// 플레이 중: 꺼낼 빵을 직접 클릭/터치 (빈 곳 클릭은 아무 일 없음)
+function startOrRestart() {
+  if (state === 'title') startGame();
+  else if (state === 'over' && overTimer <= 0) startGame();
+}
+
+window.addEventListener('keydown', (e) => {
+  if (e.code === 'Space') {
+    e.preventDefault();
+    if (!e.repeat) startOrRestart();
+  }
+});
+
+canvas.addEventListener('pointerdown', (e) => {
+  e.preventDefault();
+  if (state !== 'play') return startOrRestart();
+  const rect = canvas.getBoundingClientRect();
+  const px = (e.clientX - rect.left) * (W / rect.width);
+  const py = (e.clientY - rect.top) * (H / rect.height);
+  const lane = laneAt(px, py);
+  if (lane >= 0) takeBread(lane);
+});
+
+// ===== 그리기 =====
+function drawBread(x, y, color, alpha = 1, scale = 1) {
+  const w = BREAD_W * scale;
+  const h = BREAD_H * scale;
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.ellipse(x + w / 2, y + h / 2, w / 2, h / 2, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(0,0,0,0.18)';
+  ctx.lineWidth = 3 * scale;
+  for (let i = -1; i <= 1; i++) {
+    const cx = x + w / 2 + i * 22 * scale;
+    ctx.beginPath();
+    ctx.moveTo(cx - 6 * scale, y + 14 * scale);
+    ctx.lineTo(cx + 6 * scale, y + 30 * scale);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawBelt(y) {
+  ctx.fillStyle = '#222';
+  ctx.fillRect(0, y, W, 18);
+  ctx.fillStyle = '#555';
+  const offset = state === 'play' ? (performance.now() / 1000 * SPEED) % 40 : 0;
+  for (let x = -40 + offset; x < W; x += 40) {
+    ctx.fillRect(x, y + 6, 20, 6);
+  }
+}
+
+function drawScene() {
+  ctx.fillStyle = '#3a2819';
+  ctx.fillRect(0, 0, W, H);
+
+  // 오븐 (두 줄을 모두 덮는다)
+  const bottom = BELT_YS[1] + 10;
+  ctx.fillStyle = '#5c3d26';
+  ctx.fillRect(OVEN_LEFT, OVEN_TOP, OVEN_RIGHT - OVEN_LEFT, bottom - OVEN_TOP);
+  const glow = ctx.createLinearGradient(0, OVEN_TOP + 15, 0, bottom);
+  glow.addColorStop(0, '#7a3b1a');
+  glow.addColorStop(1, '#e0702a');
+  ctx.fillStyle = glow;
+  ctx.fillRect(OVEN_LEFT + 10, OVEN_TOP + 15, OVEN_RIGHT - OVEN_LEFT - 20, bottom - OVEN_TOP - 25);
+
+  for (const y of BELT_YS) drawBelt(y);
+
+  for (const b of breads) {
+    if (!b) continue;
+    drawBread(b.x, breadY(b.lane), stageOf(bakeOf(b)).color);
+  }
+  for (const b of lifted) drawBread(b.x, b.y, b.color, b.alpha);
+}
+
+function drawHud() {
+  ctx.textAlign = 'left';
+  ctx.font = `bold 22px ${FONT}`;
+  ctx.fillStyle = '#f7e6c4';
+  ctx.fillText('점수 ' + score, 24, 40);
+  ctx.font = `16px ${FONT}`;
+  ctx.fillStyle = '#d9bf95';
+  ctx.fillText('최고 ' + best, 24, 64);
+
+  // 남은 목숨: 작은 빵 아이콘
+  for (let i = 0; i < MAX_LIVES; i++) {
+    const alive = i < lives;
+    drawBread(W - 60 - i * 44, 22, alive ? 'rgb(214,145,48)' : 'rgba(255,255,255,0.15)', 1, 0.4);
+  }
+
+  if (messageTimer > 0) {
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, messageTimer / 0.3);
+    ctx.textAlign = 'center';
+    ctx.font = `bold 32px ${FONT}`;
+    ctx.fillStyle = messageColor;
+    ctx.fillText(message, W / 2, 410);
+    ctx.restore();
+  }
+}
+
+function drawOverlay(title, lines) {
+  ctx.fillStyle = 'rgba(20, 12, 8, 0.72)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#f7e6c4';
+  ctx.font = `bold 44px ${FONT}`;
+  ctx.fillText(title, W / 2, 170);
+  ctx.font = `20px ${FONT}`;
+  lines.forEach((line, i) => {
+    ctx.fillStyle = line.color || '#d9bf95';
+    ctx.fillText(line.text, W / 2, 225 + i * 34);
+  });
+}
+
+function draw() {
+  drawScene();
+  if (state === 'title') {
+    drawOverlay('빵 굽기 타이밍', [
+      { text: '두 줄의 빵이 저마다 다른 속도로 익어요' },
+      { text: '알맞게 구워진 빵을 직접 클릭 / 터치해서 꺼내세요' },
+      { text: '3번 실패하면 끝  ·  최고 ' + best },
+      { text: '눌러서 시작', color: '#ffe27a' },
+    ]);
+    return;
+  }
+  drawHud();
+  if (state === 'over') {
+    drawOverlay('게임 오버', [
+      { text: '점수 ' + score, color: '#f7e6c4' },
+      { text: newBest ? '최고 기록 달성!' : '최고 ' + best, color: newBest ? '#ffe27a' : '#d9bf95' },
+      { text: overTimer > 0 ? '' : '눌러서 다시 시작', color: '#ffe27a' },
+    ]);
+  }
+}
+
+// ===== 업데이트 =====
+function update(dt) {
+  if (state === 'play') {
+    for (let lane = 0; lane < breads.length; lane++) {
+      const b = breads[lane];
+      if (!b) continue;
+      b.x += SPEED * dt;
+      if (b.x > W + 20) {
+        fail(lane, '놓침');
+        if (state !== 'play') break;
+      }
+    }
+  }
+  for (const b of lifted) {
+    b.y -= 160 * dt;
+    b.alpha -= 1.5 * dt;
+  }
+  lifted = lifted.filter((b) => b.alpha > 0);
+  messageTimer = Math.max(0, messageTimer - dt);
+  overTimer = Math.max(0, overTimer - dt);
+}
+
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
